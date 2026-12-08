@@ -7,7 +7,7 @@ iptv-speedtest: 定时拉取直播源 -> 逐条测速 -> 每个频道保留码�
   SOURCES, INTERVAL_HOURS, KEEP, WORKERS, TIMEOUT, PORT, DATA_DIR
   ADMIN_PASSWORD  设置后，修改设置/触发测速需要输入此密码（订阅地址不受影响）
 """
-import base64, ipaddress, json, os, re, socket, threading, time, urllib.request
+import base64, ipaddress, json, os, re, socket, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urljoin, urlparse
@@ -56,9 +56,11 @@ DEFAULT_CFG = {
     "skip_vod": True,               # 丢弃 mp4 等点播占位视频
     "merge_names": True,            # 合并 "CCTV-1 高清" "CCTV1" 这类同名频道
     "epg_url": "https://live.fanmingming.cn/e.xml",
+    "logo_mode": "fill",            # source = 只用源自带台标；fill = 源没有才从台标库补；library = 全部用台标库
+    "logo_urls": "https://www.xn--rgv465a.top/tvlogo/{name}.png\nhttps://live.fanmingming.cn/tv/{name}.png",  # 台标库模板，一行一个，按顺序找
     "run_on_start": False,          # 容器启动后是否立即测速（默认否，等到点或手动）
     "proxy": os.getenv("PROXY", ""),
-    "_kjww": True,  # 拉取直播源列表用的代理前缀，如 https://proxy.example.com/ ；先走代理，失败再直连
+    "_kjww": True,  # 拉取直播源列表用的代理前缀，如 https://9797.cc.cd/ ；先走代理，失败再直连
 }
 
 lock = threading.Lock()
@@ -261,6 +263,78 @@ def norm(name, merge):
         return name
     n = name.upper().replace(" ", "").replace("-", "").replace("_", "")
     return re.sub(r"(高清|超清|标清|蓝光|HD|FHD|UHD|4K|8K|1080P?|720P?|\[.*?\]|\(.*?\)|（.*?）)+$", "", n) or name
+
+
+# ---------------- 台标 ----------------
+LOGO_CACHE_PATH = os.path.join(DATA, "logos.json")
+LOGO_MISS_TTL = 7 * 86400   # 找不到的频道 7 天后再查
+
+
+def logo_names(name):
+    """台标库里可能的文件名：原名、去掉高清等后缀、去掉横杠（CCTV-1 -> CCTV1）、去掉「频道」"""
+    base = re.sub(r"[\s_]*(高清|超清|标清|蓝光|HD|FHD|UHD|4K|8K|1080P?|720P?|\[.*?\]|\(.*?\)|（.*?）)+$", "", name.strip(), flags=re.I).strip() or name.strip()
+    out = []
+    for n in (name.strip(), base, base.replace("-", ""), re.sub(r"频道$", "", base), base.upper()):
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
+def url_exists(u, timeout=6):
+    """True 存在 / False 不存在(4xx) / None 网络问题"""
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(quote(u, safe=SAFE), method=method, headers={"User-Agent": UA, "Range": "bytes=0-0"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status < 400 and "html" not in (r.headers.get("Content-Type") or "")
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                return False
+            if method == "GET":
+                return False
+        except Exception:
+            if method == "GET":
+                return None
+    return None
+
+
+def resolve_logos(names, cfg):
+    """给一批频道名找台标库地址，结果缓存在 logos.json。返回 {name: url}"""
+    tpls = [t.strip() for t in re.split(r"[\r\n]+", cfg.get("logo_urls") or "") if "{name}" in t]
+    if not tpls or not names:
+        return {}
+    try:
+        cache = json.load(open(LOGO_CACHE_PATH, encoding="utf-8"))
+        if cache.get("_tpls") != tpls:
+            cache = {}
+    except Exception:
+        cache = {}
+    cache["_tpls"] = tpls
+    now = time.time()
+    todo = [n for n in names if n not in cache or (not cache[n].get("url") and now - cache[n].get("t", 0) > LOGO_MISS_TTL)]
+    net_err = [0]
+
+    def one(n):
+        for t in tpls:
+            for cand in logo_names(n):
+                u = t.replace("{name}", cand)
+                ok = url_exists(u)
+                if ok:
+                    return n, u, True
+                if ok is None:
+                    net_err[0] += 1
+        return n, "", net_err[0] == 0
+    if todo:
+        with ThreadPoolExecutor(8) as ex:
+            for n, u, sure in ex.map(one, todo):
+                if u or sure:
+                    cache[n] = {"url": u, "t": now}
+        try:
+            json.dump(cache, open(LOGO_CACHE_PATH, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+        log(f"台标：新查 {len(todo)} 个频道，命中 {sum(1 for n in todo if cache.get(n, {}).get('url'))} 个")
+    return {n: cache[n]["url"] for n in names if cache.get(n, {}).get("url")}
 
 
 def ip_kind(url):
@@ -831,6 +905,24 @@ def run_once():
         name = picks[0][1]
         groups.setdefault(pick_group(name, picks[0][2], cfg), []).extend(picks)
 
+    # 台标：同一频道所有源共享源里自带的台标，缺的再查台标库
+    mode = cfg.get("logo_mode", "fill")
+    src_logo = {}
+    if mode != "library":
+        for (name, _, logo, _, _) in entries:
+            if logo:
+                src_logo.setdefault(norm(name, cfg["merge_names"]), logo)
+    lib_logo = {}
+    if mode != "source":
+        want = sorted({p[1] for ps in groups.values() for p in ps if norm(p[1], cfg["merge_names"]) not in src_logo})
+        try:
+            lib_logo = resolve_logos(want, cfg)
+        except Exception as e:
+            log("台标库查询失败", e)
+
+    def chan_logo(name):
+        return src_logo.get(norm(name, cfg["merge_names"])) or lib_logo.get(name, "")
+
     epg = f' x-tvg-url="{cfg["epg_url"]}"' if cfg.get("epg_url") else ""
     m3u, txt, report = [f"#EXTM3U{epg}"], [], []
     for g, picks in groups.items():
@@ -838,6 +930,7 @@ def run_once():
             continue
         txt.append(f"{g},#genre#")
         for br, name, _, logo, url, r in picks:
+            logo = chan_logo(name)
             la = f' tvg-logo="{logo}"' if logo else ""
             m3u += [f'#EXTINF:-1 tvg-name="{name}"{la} group-title="{g}",{name}', url.split("$")[0]]
             txt.append(f"{name},{url}")
@@ -935,7 +1028,7 @@ def clean_cfg(new):
         v = str(new["start_time"]).strip()
         m = re.fullmatch(r"(\d{1,2})[:：](\d{2})", v)
         c["start_time"] = f"{int(m.group(1)):02d}:{m.group(2)}" if m and int(m.group(1)) < 24 and int(m.group(2)) < 60 else ""
-    for k in ("group_mode", "unmatched_group", "blacklist", "ip_version", "epg_url", "proxy"):
+    for k in ("group_mode", "unmatched_group", "blacklist", "ip_version", "epg_url", "proxy", "logo_mode", "logo_urls"):
         if k in new:
             c[k] = str(new[k]).strip()
     for k in ("skip_vod", "merge_names", "run_on_start", "keep_unknown_res"):
@@ -950,6 +1043,8 @@ def clean_cfg(new):
                             for r in new["group_rules"] if str(r.get("group", "")).strip()]
     if c["group_mode"] not in ("rules", "source"):
         c["group_mode"] = "rules"
+    if c.get("logo_mode") not in ("source", "fill", "library"):
+        c["logo_mode"] = "fill"
     if c["ip_version"] not in ("all", "ipv4", "ipv6"):
         c["ip_version"] = "all"
     return c
@@ -1084,9 +1179,9 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:5px 4px;b
 
 <section id=sources hidden>
  <div class=card><h3>拉取代理</h3>
-  <div class=row><input type=text id=proxy list=pxl placeholder="留空 = 不用代理，如 https://proxy.example.com/">
+  <div class=row><input type=text id=proxy list=pxl placeholder="留空 = 不用代理，如 https://9797.cc.cd/">
    <button onclick=save()>保存</button></div>
-  <datalist id=pxl><option value="https://proxy.example.com/"><option value="https://gh-proxy.com/"><option value="https://ghfast.top/"><option value="https://gh.llkk.cc/"></datalist>
+  <datalist id=pxl><option value="https://9797.cc.cd/"><option value="https://gh-proxy.com/"><option value="https://ghfast.top/"><option value="https://gh.llkk.cc/"></datalist>
   <div class=muted>只用于拉取源列表：先经代理，失败再直连，再试 jsDelivr 镜像。源地址里已经带了代理前缀的会照原样用。</div></div>
  <div class=card><h3>添加直播源</h3>
   <div class=row><input type=text id=nu placeholder="m3u / txt 订阅地址"></div>
@@ -1125,7 +1220,10 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:5px 4px;b
   <div class=row><label>丢弃点播占位视频</label><input type=checkbox id=skip_vod></div>
   <div class=row><label>合并同名频道</label><input type=checkbox id=merge_names><span class=muted>CCTV-1 高清 = CCTV1</span></div></div>
  <div class=card><h3>输出</h3>
-  <div class=row><label>EPG 节目单地址</label><input type=text id=epg_url></div></div>
+  <div class=row><label>EPG 节目单地址</label><input type=text id=epg_url></div>
+  <div class=row><label>台标</label><select id=logo_mode><option value=fill>源没有才用台标库补</option><option value=library>全部用台标库</option><option value=source>只用源自带的</option></select></div>
+  <div class=row><label>台标库地址</label><textarea id=logo_urls rows=2 style="flex:1;min-width:0;width:100%" placeholder="一行一个，{name} 会换成频道名"></textarea></div>
+  <div class=row><span class=muted>台标在测速结束时查，结果缓存，下次测速后生效</span></div></div>
 </section>
 
 <section id=result hidden>
@@ -1148,7 +1246,7 @@ async function api(p,body){const r=await fetch(p,body===undefined?{}:{method:'PO
 document.querySelectorAll('nav a').forEach(a=>a.onclick=()=>{tab=a.dataset.t;document.querySelectorAll('nav a').forEach(x=>x.classList.toggle('on',x==a));
  document.querySelectorAll('main section').forEach(s=>s.hidden=s.id!=tab);$('savebar').hidden=!['sources','groups','options'].includes(tab);if(tab=='result')loadResult()});
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const F=['start_time','interval_hours','keep','workers','timeout','smooth_ratio','drop_ratio','retest_workers','min_kbps','min_height','ip_version','blacklist','epg_url','proxy','group_mode','unmatched_group'],B=['skip_vod','merge_names','run_on_start','keep_unknown_res'];
+const F=['start_time','interval_hours','keep','workers','timeout','smooth_ratio','drop_ratio','retest_workers','min_kbps','min_height','ip_version','blacklist','epg_url','proxy','logo_mode','logo_urls','group_mode','unmatched_group'],B=['skip_vod','merge_names','run_on_start','keep_unknown_res'];
 async function load(){cfg=await api('/api/config');F.forEach(k=>$(k).value=cfg[k]);B.forEach(k=>$(k).checked=cfg[k]);drawSrc();drawRules()}
 function collect(){F.forEach(k=>cfg[k]=$(k).value);B.forEach(k=>cfg[k]=$(k).checked)}
 async function save(){collect();const r=await api('/api/config',cfg);if(r.ok){cfg=r.config;toast('已保存，下次测速生效');drawSrc();drawRules()}else toast(r.error)}
